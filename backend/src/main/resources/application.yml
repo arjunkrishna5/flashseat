@@ -5,5 +5,41 @@ spring:
     virtual:
       enabled: true
 
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5433}/${POSTGRES_DB:flashseat}
+    username: ${POSTGRES_USER:flashseat}
+    password: ${POSTGRES_PASSWORD:flashseat_dev_password}
+    hikari:
+      maximum-pool-size: 20
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
 server:
   port: ${SERVER_PORT:8080}
+
+flashseat:
+  hold-ttl-seconds: ${SEAT_HOLD_TTL_SECONDS:300}
+  hold-sweeper-interval-ms: ${HOLD_SWEEPER_INTERVAL_MS:15000}
+  outbox-relay-interval-ms: ${OUTBOX_RELAY_INTERVAL_MS:500}
+  mock-payment:
+    min-latency-ms: ${MOCK_PAYMENT_MIN_LATENCY_MS:50}
+    max-latency-ms: ${MOCK_PAYMENT_MAX_LATENCY_MS:150}
