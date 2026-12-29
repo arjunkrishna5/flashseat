@@ -1,0 +1,12 @@
+spring:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+
+flashseat:
+  hold-ttl-seconds: 300
+  hold-sweeper-interval-ms: 60000
+  outbox-relay-interval-ms: 200
+  mock-payment:
+    min-latency-ms: 0
+    max-latency-ms: 0
