@@ -8,6 +8,7 @@ import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface SeatRepository extends JpaRepository<Seat, UUID> {
@@ -15,6 +16,8 @@ public interface SeatRepository extends JpaRepository<Seat, UUID> {
     List<Seat> findByEventIdOrderByRowLabelAscSeatNumberAsc(UUID eventId);
 
     boolean existsByIdAndEventId(UUID seatId, UUID eventId);
+
+    Optional<Seat> findByIdAndEventId(UUID seatId, UUID eventId);
 
     @Query("""
             SELECT new com.flashseat.repository.SeatLiveStatus(
