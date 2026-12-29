@@ -32,6 +32,18 @@ spring:
 
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        retries: 3
+        max.block.ms: 5000
+    consumer:
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
 
 server:
   port: ${SERVER_PORT:8080}
@@ -40,6 +52,10 @@ flashseat:
   hold-ttl-seconds: ${SEAT_HOLD_TTL_SECONDS:300}
   hold-sweeper-interval-ms: ${HOLD_SWEEPER_INTERVAL_MS:15000}
   outbox-relay-interval-ms: ${OUTBOX_RELAY_INTERVAL_MS:500}
+  outbox-max-retries: ${OUTBOX_MAX_RETRIES:100}
+  kafka:
+    booking-events-topic: booking.events
+    booking-events-dlt-topic: booking.events.dlt
   mock-payment:
     min-latency-ms: ${MOCK_PAYMENT_MIN_LATENCY_MS:50}
     max-latency-ms: ${MOCK_PAYMENT_MAX_LATENCY_MS:150}
