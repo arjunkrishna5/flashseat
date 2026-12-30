@@ -35,3 +35,6 @@ desktop.ini
 *.log
 logs/
 tmp/
+
+# Local Planning Notes
+IMPLEMENTATION_PLAN.md
