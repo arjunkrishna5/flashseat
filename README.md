@@ -1,94 +1,57 @@
 # FlashSeat
 
-High-concurrency event ticketing and flash-sale reservation engine built with **Spring Boot 4.2**, **Java 25** (virtual threads), **PostgreSQL 17**, **Redis 7**, **Apache Kafka 4.4 (KRaft)**, and a **React 18** live seat-selection interface.
+FlashSeat is a high-concurrency event ticketing and concert seat-booking backend with a clean React seat-selection interface. It is built with **Spring Boot 4.2**, **Java 25**, **PostgreSQL 17**, **Redis 7**, and **Apache Kafka 4.4**.
 
-Designed to stay strictly correct under flash-sale spikes: zero double-bookings, temporary 5-minute seat holds with automatic expiry, persistent idempotency with SHA-256 request fingerprinting, atomic Transactional Outbox publishing to Kafka, idempotent consumers with retry topics and a Dead Letter Queue (DLQ), full Testcontainers 2.x integration coverage, and verified k6 load-test benchmarks.
+The project focuses on solving the real engineering problems that break ordinary booking websites when hundreds of people try to buy the same limited seats at the exact same second.
 
 ---
 
 ## The Problem
 
-When hundreds or thousands of buyers compete for the same limited seats at the exact same second (concert drops, sports finals, movie premieres), a standard CRUD backend fails in four ways:
+When a popular concert or sports match opens for booking, a normal CRUD application breaks in four predictable ways:
 
-1. **Double-booking (race conditions):** Two users check availability simultaneously, both see `AVAILABLE`, and both buy the same seat.
-2. **Dead inventory:** A user selects a seat and abandons checkout, leaving that seat locked indefinitely.
-3. **Duplicate charges / bookings:** Retrying or double-clicking "Pay Now" on a slow network triggers multiple bookings for the same checkout attempt.
-4. **Cascading failures and lost events:** Running slow tasks (QR ticket generation, email delivery) inside the checkout request slows down or crashes checkout; publishing directly to Kafka after a DB commit risks losing events if the process crashes in between (dual-write bug).
+1. **Double-booking:** Two people check the same seat at the exact same moment, both see it as free, and both successfully buy it.
+2. **Seats stuck forever:** A user clicks a seat, closes the tab without paying, and that seat stays locked indefinitely.
+3. **Double charges on slow networks:** A buyer clicks "Pay Now" twice (or their phone retries automatically), creating duplicate bookings for the same checkout.
+4. **Slow background work crashing checkout:** Tasks like generating QR tickets and sending confirmation emails take time. Running them inside the payment request slows down or crashes checkout under heavy traffic, and sending events directly to Kafka right after saving to the database risks losing those events if the app crashes in between.
 
-## The Solution
+## How FlashSeat Solves It
 
-| Failure Mode | How FlashSeat Solves It |
-| --- | --- |
-| Race conditions | Atomic Redis `SET seat:{eventId}:{seatId} {userId}:{holdToken} NX EX 300` fast-path rejects contending traffic in memory with `409 Conflict`, backed by PostgreSQL `@Version` optimistic locking and a partial unique index `UNIQUE (seat_id) WHERE status = 'CONFIRMED'`. |
-| Dead inventory | Every hold expires automatically via Redis TTL (`300s`) and a scheduled PostgreSQL expiry sweeper (`15s`) so abandoned seats return to `AVAILABLE` even if Redis restarts or drops expiration events. |
-| Unsafe hold release | A Redis Lua compare-and-delete script (`release_hold.lua`) deletes a hold key only if the stored `{userId}:{holdToken}` matches, preventing a late release from wiping out another user's newer hold. |
-| Stale seat maps | Cache-aside caches only static seat metadata (row, number, section, price). Live status (`AVAILABLE` / `HELD` / `BOOKED`) is overlaid freshly from PostgreSQL on every read. |
-| Duplicate / tampered checkouts | Atomic `INSERT ... ON CONFLICT DO NOTHING` claims `Idempotency-Key` with a SHA-256 hash of the payload. Identical retries replay the stored response (`Idempotency-Replayed: true`); mismatched payloads return `422`. |
-| Slow payment locking DB | Simulated payment I/O runs outside any open database transaction so PostgreSQL row locks and Hikari connections are never held during network waits. |
-| Dual-write bug | The booking row, seat transition, idempotency completion, and `outbox_events` (`PENDING`) row commit in one ACID PostgreSQL transaction. A scheduled relay publishes pending rows using `FOR UPDATE SKIP LOCKED`. |
-| Duplicate Kafka delivery and poison pills | Independent consumer groups (`ticket-service-group`, `notification-service-group`) guard work with `processed_events(event_id, consumer_group)`. Failing notifications retry with exponential backoff via `@RetryableTopic` and route permanently failing messages to `booking.events.dlt`. |
+When you select a seat in FlashSeat, your request goes through a few deliberate layers designed to keep booking fast and strictly accurate:
+
+- **Fast 5-minute seat holds:** Redis handles the first rush of clicks with an atomic claim that expires automatically after 5 minutes. If 500 people click Seat `A1` at once, 1 person wins and the other 499 are turned away instantly with `409 Conflict` before even bothering the database.
+- **Database as the final safety net:** Every hold and confirmed booking is double-checked and saved inside PostgreSQL. Optimistic locking (`@Version`) and a unique rule allowing only one confirmed booking per seat make double-booking physically impossible, even if Redis restarts.
+- **Safe release and cleanup:** A small Redis Lua script checks ownership before deleting a hold, so a delayed cancel request from one user can never erase someone else's newer hold. A background sweeper also clears expired holds inside PostgreSQL every 15 seconds.
+- **Fresh seat availability:** Seat layout details (row, number, price) are cached in Redis for speed, while live status (`AVAILABLE`, `HELD`, `BOOKED`) is always read fresh so users never see already-sold seats pretending to be free.
+- **Protection against duplicate payments:** Every checkout sends an `Idempotency-Key` along with a SHA-256 fingerprint of the request. Retrying the same click safely returns the original receipt instead of charging twice, while reusing the same key for a different seat is rejected.
+- **Reliable background tickets and emails:** Payment simulation runs outside the database transaction so database connections are never stuck waiting on external gateways. Once confirmed, the booking and an outbox event are saved together in one PostgreSQL transaction. A background relay pushes that event to Apache Kafka, where two separate workers generate the QR ticket and log the confirmation email. Duplicate Kafka messages are ignored safely, and repeatedly failing emails retry with backoff before moving to a Dead Letter Queue (DLQ) so nothing disappears silently.
 
 ---
 
-## Architecture
+## How a Booking Flows (Top to Bottom)
 
 ```mermaid
-flowchart LR
-    UI["React 18 + Vite UI<br/>(1s live polling)"] --> API["Spring Boot 4.2 API<br/>(Java 25, Virtual Threads)"]
-    K6["k6 Load Tests<br/>(500 VUs / 200 VUs)"] --> API
+flowchart TD
+    U["User (React UI or k6 Load Test)"] --> API["Spring Boot API (Java 25, Virtual Threads)"]
 
-    API -->|"Static layout cache<br/>+ atomic SET NX EX 300<br/>+ Lua release"| REDIS[("Redis 7")]
-    API -->|"ACID tx: Seat @Version,<br/>Booking partial unique,<br/>Idempotency + Outbox"| PG[("PostgreSQL 17")]
+    API -->|"1. Browse seats<br/>(layout cached, live status fresh)"| REDIS[("Redis 7<br/>Fast Cache & 5-min Holds")]
+    API -->|"2. Hold seat<br/>(atomic SET NX EX 300; Lua safe release)"| REDIS
 
-    SWEEP["HoldExpirySweeper<br/>(@Scheduled 15s)"] -->|"Reset expired HELD"| PG
-    RELAY["OutboxRelayScheduler<br/>(@Scheduled 500ms,<br/>FOR UPDATE SKIP LOCKED)"] -->|"Poll PENDING"| PG
-    RELAY -->|"Publish keyed by bookingId"| KAFKA["Apache Kafka 4.4<br/>topic: booking.events"]
+    API -->|"3. Save hold or confirm booking<br/>(outside payment wait)"| PAY["Mock Payment Service<br/>(50-150ms simulated delay)"]
+    PAY -->|"4. Approved"| DB[("PostgreSQL 17<br/>Single Source of Truth")]
 
-    KAFKA --> TC["TicketConsumer<br/>(ticket-service-group)"]
-    KAFKA --> NC["NotificationConsumer<br/>(notification-service-group)"]
+    DB -->|"One ACID transaction:<br/>Seat BOOKED + Booking row +<br/>Idempotency result + Outbox PENDING"| OUTBOX["Outbox Relay<br/>(polls every 500ms)"]
+    SWEEP["Hold Expiry Sweeper<br/>(every 15s)"] -->|"Clears abandoned holds"| DB
 
-    TC -->|"processed_events guard<br/>+ QR SHA-256 hash"| PG
-    NC -->|"processed_events guard<br/>+ EMAIL log"| PG
-    NC -->|"3 attempts, backoff"| RETRY["Retry Topics<br/>(-retry-1000, -retry-2000)"]
-    RETRY -->|"Exhausted"| DLT["Dead Letter Queue<br/>booking.events.dlt"]
-    DLT --> DltHandler["@DltHandler<br/>records FAILED status"]
-    DltHandler --> PG
-```
+    OUTBOX -->|"5. Publishes ORDER_CONFIRMED"| KAFKA["Apache Kafka 4.4<br/>topic: booking.events"]
 
-### Hold and Checkout Flow
+    KAFKA --> TC["Ticket Worker<br/>(generates QR hash)"]
+    KAFKA --> NC["Notification Worker<br/>(sends/logs email)"]
 
-```mermaid
-sequenceDiagram
-    actor User
-    participant API as Spring Boot API
-    participant Redis as Redis 7
-    participant PG as PostgreSQL 17
-    participant Pay as Mock Payment
-    participant Kafka as Kafka 4.4
-
-    User->>API: POST /seats/{id}/hold (X-User-Id)
-    API->>Redis: SET seat:{event}:{seat} user:token NX EX 300
-    alt Already held
-        Redis-->>API: nil
-        API-->>User: 409 Conflict
-    else Claimed
-        Redis-->>API: OK
-        API->>PG: Conditional UPDATE seats -> HELD
-        API-->>User: 200 OK (holdToken, expiresAt)
-    end
-
-    User->>API: POST /bookings/confirm (Idempotency-Key)
-    API->>PG: Atomic claim key + SHA-256 request_hash
-    API->>PG: Verify hold ownership and expiry
-    API->>Pay: Charge (outside DB transaction)
-    Pay-->>API: Approved (paymentRef)
-    API->>PG: Single ACID tx: BOOKED (@Version) + booking + outbox PENDING + idempotency COMPLETED
-    API->>Redis: Lua compare-and-delete hold key
-    API-->>User: 201 Created
-
-    Note over PG,Kafka: Async outbox relay publishes ORDER_CONFIRMED to booking.events
-    PG-->>Kafka: OutboxRelayScheduler -> PUBLISHED
-    Kafka-->>PG: TicketConsumer -> tickets (QR hash), NotificationConsumer -> notifications (SENT/FAILED)
+    TC --> DB
+    NC -->|"Success"| DB
+    NC -->|"Failure: retries 3x with backoff"| DLT["Dead Letter Queue<br/>booking.events.dlt"]
+    DLT -->|"Logs FAILED status"| DB
 ```
 
 ---
@@ -97,15 +60,14 @@ sequenceDiagram
 
 | Layer | Technology |
 | --- | --- |
-| Backend | Java 25 (virtual threads enabled), Spring Boot 4.2.1, Spring MVC, Spring Data JPA (Hibernate 7), Spring Validation, Spring Actuator + Micrometer |
-| Database | PostgreSQL 17 (`alpine`), Flyway migrations (`V1` schema, `V2` seed data) |
-| Cache & Holds | Redis 7 (`alpine`), Spring Data Redis (`StringRedisTemplate`), custom Lua script |
-| Messaging | Apache Kafka 4.4.0 (KRaft mode, no ZooKeeper), Spring Kafka (`@RetryableTopic`, `@DltHandler`) |
-| API Docs | OpenAPI 3 / Swagger UI (`springdoc-openapi-starter-webmvc-ui` 3.2.1) |
+| Backend | Java 25 (virtual threads), Spring Boot 4.2.1, Spring MVC, Spring Data JPA, Hibernate 7, Actuator + Micrometer |
+| Database | PostgreSQL 17 (`alpine`), Flyway SQL migrations (`V1` schema, `V2` sample concert) |
+| Cache & Holds | Redis 7 (`alpine`), Spring Data Redis, custom Lua script |
+| Messaging | Apache Kafka 4.4.0 (KRaft mode, no ZooKeeper), Spring Kafka retries and DLQ |
+| API Docs | OpenAPI 3 / Swagger UI (`springdoc-openapi` 3.2.1) |
 | Frontend | React 18, TypeScript, Vite 6, Tailwind CSS 3 |
-| Testing | JUnit 5, Testcontainers 2.x (`postgres:17-alpine`, `redis:7-alpine`, `apache/kafka:4.4.0`), Maven Failsafe |
-| Load Testing | Grafana k6 (Docker `grafana/k6`), built-in web dashboard and HTML report export |
-| CI & Containers | Docker Compose, GitHub Actions (`ci.yml`) |
+| Testing | JUnit 5 + Testcontainers 2.x (correctness), Grafana k6 (load/speed) |
+| Containers & CI | Docker Compose, GitHub Actions |
 
 ---
 
@@ -114,139 +76,132 @@ sequenceDiagram
 ```text
 flashseat/
 ├── backend/                          # Spring Boot 4.2 backend (Maven Wrapper included)
-│   ├── pom.xml                       # Dependencies, Spring Boot 4.2.1, Failsafe IT plugin
-│   ├── mvnw / mvnw.cmd               # Maven Wrapper (no global Maven install required)
+│   ├── pom.xml                       # Dependencies, Spring Boot 4.2.1, integration test plugin
+│   ├── mvnw / mvnw.cmd               # Runs Maven without needing a global Maven install
 │   └── src/
 │       ├── main/
 │       │   ├── java/com/flashseat/
-│       │   │   ├── config/           # Kafka topics, Redis Lua script bean, OpenAPI, CORS, Scheduling
-│       │   │   ├── controller/       # REST endpoints (Events, Seat Holds, Bookings, Admin status)
-│       │   │   ├── dto/              # Java record request/response schemas and Kafka event payload
-│       │   │   ├── exception/        # Domain exceptions and RFC 7807 ProblemDetail handler
-│       │   │   ├── messaging/        # Idempotent Kafka consumers, retry topics, and DLT handler
-│       │   │   ├── model/            # JPA entities and enums mapped to Flyway tables
-│       │   │   ├── outbox/           # OutboxRelayScheduler (FOR UPDATE SKIP LOCKED)
-│       │   │   ├── repository/       # Spring Data JPA repositories and atomic native queries
-│       │   │   ├── scheduler/        # HoldExpirySweeper (cleans abandoned DB holds every 15s)
-│       │   │   └── service/          # EventService, HoldService, BookingService, MockPaymentService
+│       │   │   ├── config/           # Kafka topics, Lua script loader, Swagger, CORS, scheduling
+│       │   │   ├── controller/       # HTTP endpoints for events, holds, bookings, and status
+│       │   │   ├── dto/              # Request/response Java records and Kafka event shape
+│       │   │   ├── exception/        # Clean JSON error responses (ProblemDetail)
+│       │   │   ├── messaging/        # Kafka ticket worker, notification worker, and DLQ handler
+│       │   │   ├── model/            # Java classes matching PostgreSQL tables
+│       │   │   ├── outbox/           # Background job moving DB outbox rows into Kafka
+│       │   │   ├── repository/       # Database queries and atomic updates
+│       │   │   ├── scheduler/        # Sweeper resetting expired holds back to AVAILABLE
+│       │   │   └── service/          # Core booking, hold, event, and mock payment logic
 │       │   └── resources/
-│       │       ├── application.yml   # Datasource, Redis, Kafka, Actuator, and domain settings
-│       │       ├── db/migration/     # Versioned Flyway SQL schema (V1) and concert seed data (V2)
-│       │       └── lua/              # Atomic Redis compare-and-delete script (release_hold.lua)
+│       │       ├── application.yml   # Ports, DB/Redis/Kafka connections, and app timings
+│       │       ├── db/migration/     # Versioned SQL table creation (V1) and 50-seat seed (V2)
+│       │       └── lua/              # Atomic Redis hold release script (release_hold.lua)
 │       └── test/
-│           ├── java/com/flashseat/   # BaseIntegrationTest, Testcontainers config, and 5 *IT suites
-│           └── resources/            # Test profile config (0ms mock payment for tight concurrency races)
-├── frontend/                         # Minimal React 18 + TypeScript + Vite + Tailwind seat-grid UI
+│           ├── java/com/flashseat/   # Automated integration tests (Testcontainers 2.x)
+│           └── resources/            # Fast test settings (0ms mock payment delay)
+├── frontend/                         # Minimal React seat-selection UI
 │   └── src/
-│       ├── api.ts                    # Typed HTTP client matching backend REST and ProblemDetail APIs
-│       ├── types.ts                  # TypeScript interfaces mirroring backend DTO records
-│       ├── utils.ts                  # Price, date, countdown, and Idempotency-Key helpers
-│       └── components/               # SeatMap (curved stage + live grid) and CheckoutPanel (receipt)
-├── load-tests/                       # Reproducible Grafana k6 scripts and SQL reset helper
-│   ├── reset.sql                     # Truncates transactional tables and resets all 50 seats
-│   ├── single-seat-collision.js      # 500 VUs racing for 1 seat (A1)
-│   ├── flash-sale.js                 # 500 VUs racing for 10 hot seats (A1-A10)
-│   ├── sustained-mixed.js            # 200 VUs for 23s (80% GET /seats, 20% POST /hold)
-│   └── idempotency-storm.js          # 20 parallel checkouts sharing one Idempotency-Key
+│       ├── api.ts                    # Functions that call the backend REST APIs
+│       ├── types.ts                  # TypeScript types matching backend responses
+│       ├── utils.ts                  # Formatting for price, date, countdown, and keys
+│       └── components/               # SeatMap (live grid) and CheckoutPanel (hold/pay/receipt)
+├── load-tests/                       # Grafana k6 load-testing scripts
+│   ├── reset.sql                     # Resets all 50 seats back to AVAILABLE before a test
+│   ├── single-seat-collision.js      # 500 users fighting for Seat A1
+│   ├── flash-sale.js                 # 500 users fighting for Seats A1-A10
+│   ├── sustained-mixed.js            # 200 active users browsing + holding for 23 seconds
+│   └── idempotency-storm.js          # 20 duplicate checkout requests sharing one key
 ├── docs/
-│   └── benchmarks/                   # Saved k6 JSON summaries, HTML graph report, and BENCHMARKS.md
+│   └── benchmarks/                   # Saved k6 JSON results, HTML graph report, and BENCHMARKS.md
 ├── .github/
-│   └── workflows/ci.yml              # GitHub Actions CI: backend verify + frontend production build
-├── docker-compose.yml                # One-command Postgres 17, Redis 7, Kafka 4.4, and topic init
-└── .env.example                      # Template for local environment overrides (no secrets)
+│   └── workflows/ci.yml              # GitHub Actions CI: runs backend tests + frontend build
+├── docker-compose.yml                # Starts PostgreSQL, Redis, Kafka, and creates topics
+└── .env.example                      # Template for local settings (no real secrets)
 ```
 
 ---
 
-## API Reference
+## API Endpoints
 
-Interactive OpenAPI documentation is available at `http://localhost:8080/swagger-ui.html` when the backend is running.
+Once the backend is running, you can browse and test all endpoints interactively at `http://localhost:8080/swagger-ui.html`.
 
-| Method & Path | Headers | Purpose |
-| --- | --- | --- |
-| `GET /api/v1/events` | - | List events |
-| `GET /api/v1/events/{eventId}` | - | Get event metadata |
-| `GET /api/v1/events/{eventId}/seats` | - | Get seat map (static layout cached in Redis, live status from PostgreSQL) |
-| `POST /api/v1/events/{eventId}/seats/{seatId}/hold` | `X-User-Id` | Acquire a 5-minute seat hold (`200` with `holdToken`, or `409 Conflict`) |
-| `DELETE /api/v1/events/{eventId}/seats/{seatId}/hold` | `X-User-Id`, `X-Hold-Token` | Safely release an owned hold via Lua compare-and-delete (`204` or `409`) |
-| `POST /api/v1/bookings/confirm` | `X-User-Id`, `Idempotency-Key` | Confirm a held seat (`201`, replay `201` with `Idempotency-Replayed: true`, `402`, `409`, or `422`) |
-| `GET /api/v1/bookings/{bookingId}` | - | Fetch booking receipt plus async QR ticket and notification status |
-| `GET /api/v1/admin/status` | - | Outbox (`PENDING`/`PUBLISHED`/`FAILED`), tickets, notifications, and DLQ counts |
-| `GET /actuator/metrics/{name}` | - | Micrometer counters (`flashseat.seat.hold.*`, `flashseat.booking.*`, `flashseat.outbox.*`, `flashseat.dlq.routed`) |
+- `GET /api/v1/events` — Lists all available concerts.
+- `GET /api/v1/events/{eventId}` — Returns details for a single concert.
+- `GET /api/v1/events/{eventId}/seats` — Returns all seats with cached layout info and live availability.
+- `POST /api/v1/events/{eventId}/seats/{seatId}/hold` — Holds a seat for 5 minutes for the user in `X-User-Id`.
+- `DELETE /api/v1/events/{eventId}/seats/{seatId}/hold` — Cancels a hold if `X-User-Id` and `X-Hold-Token` match.
+- `POST /api/v1/bookings/confirm` — Confirms payment and books a held seat safely using `Idempotency-Key`.
+- `GET /api/v1/bookings/{bookingId}` — Shows the booking receipt, generated QR ticket hash, and email status.
+- `GET /api/v1/admin/status` — Returns live counts for outbox events, tickets, emails, and DLQ failures.
 
-**Deterministic demo accounts:** Use `dlq-test` as `X-User-Id` to trigger notification retries through to `booking.events.dlt` (while ticket issuance still succeeds). Use `pay-fail` (or header `X-Simulate-Payment-Failure: true`) to trigger a `402 Payment Required` decline.
+**Test accounts built in:** Pass `dlq-test` as `X-User-Id` to simulate email failure into the DLQ (your QR ticket still generates). Pass `pay-fail` as `X-User-Id` to simulate a declined payment (`402`).
 
 ---
 
-## Verification and Benchmarks
+## Testing and Benchmarks
 
-### 1. Automated Integration Tests (Testcontainers 2.x)
+FlashSeat is tested in two different ways — one checks **correctness**, and the other checks **speed under pressure**:
 
-Run with `./mvnw verify` (or `.\mvnw.cmd verify` on Windows). Spins up real temporary `postgres:17-alpine`, `redis:7-alpine`, and `apache/kafka:4.4.0` containers and verifies the full HTTP-to-Kafka stack:
+### 1. Correctness Tests (Testcontainers 2.x)
+Run with `./mvnw verify` (or `.\mvnw.cmd verify`). Testcontainers automatically starts temporary real PostgreSQL, Redis, and Kafka containers inside Docker so every test runs against the real stack, then deletes them when done.
 
-| Suite | Result | What It Verifies |
-| --- | :---: | --- |
-| `FlashseatBackendApplicationTests` | Pass (1/1) | Spring Boot 4.2 context, Flyway migrations, Hibernate `ddl-auto: validate` |
-| `ConcurrencyBookingIT` | Pass (1/1) | 50 virtual threads racing for 1 seat (`A1`): 1 x `201`, 49 x `409`, 1 DB row |
-| `HotEventTenSeatsIT` | Pass (1/1) | 100 virtual threads racing for 10 seats (`A1-A10`): 10 distinct confirmed bookings, 0 oversells |
-| `IdempotencyIT` | Pass (1/1) | 10 parallel checkouts sharing one `Idempotency-Key`: 1 booking, replay returns `201` (`replayed=true`), tampered seat returns `422` |
-| `HoldExpiryAndLuaSafetyIT` | Pass (1/1) | Expiry sweeper resets abandoned hold; stale token gets `409`; Lua refuses to delete new owner's Redis key |
-| `OutboxAndDlqIT` | Pass (1/1) | Outbox moves `PENDING -> PUBLISHED`; duplicate Kafka delivery produces 1 ticket and 1 email; `dlq-test` retries 3x into `booking.events.dlt` |
+- **`FlashseatBackendApplicationTests`** — Confirms the app starts cleanly, migrations run, and database columns match Java entities.
+- **`ConcurrencyBookingIT`** — 50 threads rush Seat `A1` at the same instant: exactly 1 succeeds, 49 get `409 Conflict`.
+- **`HotEventTenSeatsIT`** — 100 threads rush Seats `A1-A10`: exactly 10 unique bookings, 0 double-bookings.
+- **`IdempotencyIT`** — 10 parallel checkouts reuse one key: only 1 booking is created; reusing the key for a different seat returns `422`.
+- **`HoldExpiryAndLuaSafetyIT`** — Verifies expired holds clear automatically and an old token cannot delete a new user's hold.
+- **`OutboxAndDlqIT`** — Verifies outbox delivery to Kafka, duplicate messages do not create extra tickets/emails, and `dlq-test` lands in `booking.events.dlt`.
 
-### 2. k6 Load-Test Results
+### 2. Load and Speed Tests (Grafana k6)
+Measured locally with the entire stack running on one laptop (`50-150ms` simulated payment delay on checkout):
 
-Measured locally on a single machine running backend, k6, PostgreSQL, Redis, and Kafka together (no mocks; `50-150ms` simulated payment latency on checkout).
-
-- **Hardware:** 13th Gen Intel Core i7-13650HX (14 cores / 20 threads), 23.8 GB RAM (Windows 11)
+- **Machine:** 13th Gen Intel Core i7-13650HX (14 cores / 20 threads), 23.8 GB RAM (Windows 11)
 - **Date:** 2026-12-30
-- **Full report and raw JSON:** [`docs/benchmarks/BENCHMARKS.md`](./docs/benchmarks/BENCHMARKS.md)
+- **Full report:** [`docs/benchmarks/BENCHMARKS.md`](./docs/benchmarks/BENCHMARKS.md)
 - **Interactive graph report:** [`docs/benchmarks/sustained-mixed-report.html`](./docs/benchmarks/sustained-mixed-report.html)
 
-| Scenario | Load Profile | Total Requests | Throughput | p50 | p95 | Outcome | Oversells |
+| Scenario | Seats & Users | Requests | Speed | p50 | p95 | Result | Oversells |
 | --- | --- | ---: | ---: | ---: | ---: | --- | :---: |
-| **1. Single-Seat Collision** | 500 VUs on 1 seat (`A1`) | 501 | **839.44 req/s** | 157.15 ms | 284.43 ms | 1 x `201`, 499 x `409`, 0 errors | 0 |
-| **2. Flash-Sale Hot Drop** | 500 VUs on 10 seats (`A1-A10`) | 510 | **1,922.06 req/s** | 11.98 ms | **26.19 ms** | 10 x `201`, 490 x `409`, 0 errors | 0 |
-| **3. Sustained Mixed Traffic** | 200 VUs for 23s (80% `GET /seats`, 20% `POST /hold`) | **62,970** | **2,737.78 req/s** | 53.35 ms | **104.28 ms** | 50,364 reads, 50 holds, 12,555 x `409` | 0 |
-| **4. Idempotency Storm** | 20 parallel checkouts, same `Idempotency-Key` | 20 | 190.66 req/s | 23.03 ms | 30.08 ms | 1 x `201`, 19 x `409`, 0 errors | 0 |
+| **Single-Seat Collision** | 1 seat (`A1`), 500 users at once | 501 | 839 req/s | 157 ms | 284 ms | 1 booked, 499 blocked (`409`) | 0 |
+| **Flash-Sale Hot Drop** | 10 seats (`A1-A10`), 500 users at once | 510 | 1,922 req/s | 12 ms | 26 ms | 10 booked, 490 blocked (`409`) | 0 |
+| **Sustained Mixed Traffic** | All 50 seats, 200 users for 23s (80% browse, 20% hold) | 62,970 | 2,738 req/s | 53 ms | 104 ms | 50,364 reads, 50 holds, 12,555 `409`s | 0 |
+| **Idempotency Storm** | 1 held seat, 20 duplicate checkouts at once | 20 | 191 req/s | 23 ms | 30 ms | 1 booked, 19 stopped (`409`) | 0 |
 
-Notes:
-- Scenario 1 was the cold first burst immediately after JVM startup.
-- Scenario 3 logged **1** client-side TCP `connect: connection refused` warning from the Windows/Docker bridge during initial ramp-up out of `62,970` requests (`0.0016%`); Spring Boot returned **0** HTTP 5xx responses.
-- After Scenario 2 (4s later), `GET /api/v1/admin/status` confirmed: `outboxPending=0`, `outboxPublished=10`, `ticketsIssued=10`, `notificationsSent=10`, `dlqEventsReceived=0`.
-- Micrometer counters reconciled across all 4 runs: `hold.success=62` (`1+10+50+1`), `hold.conflict=13,544` (`499+490+12,555`), `booking.confirmed=12` (`1+10+1`), `outbox.published=12`.
+*Notes: Scenario 1 was the first cold burst right after startup. In Scenario 3, 1 out of 62,970 requests hit a local Windows/Docker bridge connection refusal during ramp-up (`0.0016%`); the backend itself returned zero HTTP 5xx errors. After Scenario 2, all 10 bookings produced 10 outbox events, 10 QR tickets, and 10 sent emails with 0 DLQ errors.*
 
 ---
 
-## Design Tradeoffs
+## Known Limitations and Design Choices
 
-- **PostgreSQL over Redis as source of truth:** Redis absorbs burst contention and shields the connection pool, but RAM state is volatile and lock leases can expire during GC pauses. Every state transition is ultimately validated and persisted in PostgreSQL (`@Version` + partial unique index).
-- **Lua script instead of Redisson `RLock`:** A 5-minute seat hold is application state with a TTL, not a long-held mutex lock. Plain `SET NX EX` plus a 5-line compare-and-delete Lua script avoids extra dependency friction and keeps behavior explicit.
-- **Polling (`1s`) over WebSockets:** Keeps the demo client simple and stateless behind standard HTTP while animating live flash-sale updates cleanly.
-- **Payment outside the DB transaction:** External payment latency (`50-150ms` simulated, often seconds in production) must never hold open database row locks or exhaust the connection pool. If a hold expires mid-payment, the service triggers a compensating refund log and returns `409`.
-- **Single-node Kafka & mock auth:** Auth is represented via `X-User-Id` and payments via `MockPaymentService` so the repository stays focused on concurrency, consistency, and fault-tolerant messaging.
+These are intentional simplifications to keep the project focused and easy to run locally:
+
+- **No login/password system:** Users are switched via an `X-User-Id` header or dropdown so the codebase stays focused on booking correctness rather than auth boilerplate.
+- **Simulated payments:** `MockPaymentService` mimics network delay and declined cards instead of calling a real gateway like Razorpay or Stripe.
+- **1-second polling instead of WebSockets:** The React seat grid refreshes once every second. It is simple, reliable, and plenty for watching live seat holds and sales happen.
+- **Single-node Kafka and local benchmarks:** The Docker setup runs one broker for local development, and k6 benchmarks ran on a single laptop sharing CPU and RAM with all containers rather than a distributed cloud cluster.
+- **PostgreSQL always wins over Redis:** Even though Redis handles fast burst blocking, Redis lives in RAM and is not treated as permanent storage. Final booking rules are always enforced in PostgreSQL.
 
 ---
 
-## Prerequisites and Local Setup
+## Prerequisites and Setup
 
-### What to Download
-- **Docker Desktop** (required for Postgres, Redis, Kafka, Testcontainers, and k6)
-- **JDK 25** (Eclipse Temurin or Oracle JDK 25)
+### Required Software
+- **Docker Desktop** (runs PostgreSQL, Redis, Kafka, Testcontainers, and k6)
+- **JDK 25** (Temurin or Oracle)
 - **Node.js 20+** (includes `npm`)
 - **Git**
 
-*(Maven and k6 do **not** need manual installation — the repo includes the Maven Wrapper `mvnw`/`mvnw.cmd`, and k6 runs via `grafana/k6` in Docker.)*
+*Maven and k6 do not need to be installed separately — Maven runs via the included `mvnw`/`mvnw.cmd` wrapper, and k6 runs inside Docker.*
 
-> **Port note:** Docker PostgreSQL maps to host port **`5433`** by default (`5433:5432`) to avoid conflicting with an existing local Windows PostgreSQL installation on `5432`. Override any port or setting by copying `.env.example` to `.env`.
+> **Port note:** Docker PostgreSQL uses host port **`5433`** (`5433:5432`) so it does not clash with a local Windows PostgreSQL install on `5432`. Copy `.env.example` to `.env` if you want to customize ports or timings.
 
-### 1. Start Infrastructure
+### 1. Start PostgreSQL, Redis, and Kafka
 ```bash
 docker compose up -d
 docker compose ps
 ```
-Wait until `flashseat-postgres`, `flashseat-redis`, and `flashseat-kafka` report `healthy`. (`flashseat-kafka-init` creates `booking.events` and `booking.events.dlt` and exits with code `0`.)
+Wait until `flashseat-postgres`, `flashseat-redis`, and `flashseat-kafka` show `healthy`.
 
-### 2. Start Backend API
+### 2. Start the Backend
 ```bash
 cd backend
 # Windows
@@ -254,44 +209,34 @@ cd backend
 # macOS / Linux
 ./mvnw spring-boot:run
 ```
-Flyway automatically runs `V1__init_schema.sql` and `V2__seed_sample_event.sql` (1 concert, 50 seats; Row `A` seats `A1-A10` are the Front Stage flash-sale seats).
-- Swagger UI: `http://localhost:8080/swagger-ui.html`
-- Health check: `http://localhost:8080/actuator/health`
+Flyway automatically creates all tables and seeds 1 concert with 50 seats (`A1-A10` are the Front Stage seats). Swagger UI opens at `http://localhost:8080/swagger-ui.html`.
 
-### 3. Start Frontend Demo UI
+### 3. Start the Frontend
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
-Open `http://localhost:5173`. Open two tabs with different accounts (`user-1`, `user-2`) to test live holds, countdown timers, conflicts, `Simulate double-click`, `dlq-test`, and `pay-fail`.
+Open `http://localhost:5173`. Try opening two browser tabs as `user-1` and `user-2` to watch live holds, countdown timers, conflicts, duplicate-click protection, `dlq-test`, and `pay-fail`.
 
-### 4. Run Automated Integration Tests
+### 4. Run Tests
 ```bash
 cd backend
 .\mvnw.cmd verify   # macOS / Linux: ./mvnw verify
 ```
 
-### 5. Reproduce k6 Benchmarks (Optional Live Dashboard)
-With Docker and the backend running, reset state and run any script under `load-tests/`:
-
+### 5. Run k6 Load Tests (Optional Live Graph)
+With Docker and the backend running:
 ```powershell
-# Reset database and Redis
 docker exec -i flashseat-postgres psql -U flashseat -d flashseat -c "TRUNCATE TABLE notifications, tickets, processed_events, outbox_events, bookings, idempotency_keys; UPDATE seats SET status='AVAILABLE', held_by_user_id=NULL, hold_token=NULL, hold_expires_at=NULL, version=0;"
 docker exec flashseat-redis redis-cli FLUSHDB
 
-# Run sustained mixed test with live browser dashboard at http://localhost:5665
 docker run --rm -p 5665:5665 --add-host=host.docker.internal:host-gateway `
   -e K6_WEB_DASHBOARD=true `
   -v "${PWD}\load-tests:/scripts" `
   grafana/k6 run /scripts/sustained-mixed.js
 ```
-
-To inspect Kafka topics visually, start the optional debug UI:
-```bash
-docker compose --profile debug up -d
-```
-Then open `http://localhost:8085`.
+Open `http://localhost:5665` while it runs to view live graphs. To browse Kafka topics visually, run `docker compose --profile debug up -d` and visit `http://localhost:8085`.
 
 ---
 
