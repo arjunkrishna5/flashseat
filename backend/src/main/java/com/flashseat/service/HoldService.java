@@ -5,6 +5,8 @@ import com.flashseat.exception.ConflictException;
 import com.flashseat.exception.ResourceNotFoundException;
 import com.flashseat.model.SeatStatus;
 import com.flashseat.repository.SeatRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -28,17 +30,24 @@ public class HoldService {
     private final DefaultRedisScript<Long> releaseHoldScript;
     private final TransactionTemplate transactionTemplate;
     private final long holdTtlSeconds;
+    private final Counter holdSuccessCounter;
+    private final Counter holdConflictCounter;
+    private final Counter holdReleasedCounter;
 
     public HoldService(SeatRepository seatRepository,
                        StringRedisTemplate redisTemplate,
                        DefaultRedisScript<Long> releaseHoldScript,
                        TransactionTemplate transactionTemplate,
+                       MeterRegistry meterRegistry,
                        @Value("${flashseat.hold-ttl-seconds:300}") long holdTtlSeconds) {
         this.seatRepository = seatRepository;
         this.redisTemplate = redisTemplate;
         this.releaseHoldScript = releaseHoldScript;
         this.transactionTemplate = transactionTemplate;
         this.holdTtlSeconds = holdTtlSeconds;
+        this.holdSuccessCounter = meterRegistry.counter("flashseat.seat.hold.success");
+        this.holdConflictCounter = meterRegistry.counter("flashseat.seat.hold.conflict");
+        this.holdReleasedCounter = meterRegistry.counter("flashseat.seat.hold.released");
     }
 
     public HoldSeatResponse holdSeat(UUID eventId, UUID seatId, String userId) {
@@ -54,6 +63,7 @@ public class HoldService {
             Boolean acquired = redisTemplate.opsForValue()
                     .setIfAbsent(redisKey, redisValue, Duration.ofSeconds(holdTtlSeconds));
             if (Boolean.FALSE.equals(acquired)) {
+                holdConflictCounter.increment();
                 throw new ConflictException("Seat is currently held by another user: " + seatId);
             }
             redisAcquired = Boolean.TRUE.equals(acquired);
@@ -80,6 +90,7 @@ public class HoldService {
                 if (redisAcquired) {
                     releaseRedisHoldSafely(redisKey, redisValue);
                 }
+                holdConflictCounter.increment();
                 throw new ConflictException("Seat is unavailable (already held or booked): " + seatId);
             }
         } catch (RuntimeException ex) {
@@ -89,6 +100,7 @@ public class HoldService {
             throw ex;
         }
 
+        holdSuccessCounter.increment();
         log.info("Seat held: event={} seat={} user={} expiresAt={}", eventId, seatId, userId, expiresAt);
         return new HoldSeatResponse(eventId, seatId, userId, SeatStatus.HELD, holdToken, expiresAt, holdTtlSeconds);
     }
@@ -110,6 +122,7 @@ public class HoldService {
         }
 
         releaseRedisHoldSafely(seatHoldKey(eventId, seatId), holdValue(userId, holdToken));
+        holdReleasedCounter.increment();
         log.info("Seat hold released: event={} seat={} user={}", eventId, seatId, userId);
     }
 

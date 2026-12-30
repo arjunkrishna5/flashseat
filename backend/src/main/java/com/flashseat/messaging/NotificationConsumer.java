@@ -5,6 +5,8 @@ import com.flashseat.model.Notification;
 import com.flashseat.model.NotificationStatus;
 import com.flashseat.repository.NotificationRepository;
 import com.flashseat.repository.ProcessedEventRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.BackOff;
@@ -32,13 +34,16 @@ public class NotificationConsumer {
     private final NotificationRepository notificationRepository;
     private final ObjectMapper objectMapper;
     private final AtomicLong dlqCounter = new AtomicLong(0);
+    private final Counter dlqMetricCounter;
 
     public NotificationConsumer(ProcessedEventRepository processedEventRepository,
                                 NotificationRepository notificationRepository,
-                                ObjectMapper objectMapper) {
+                                ObjectMapper objectMapper,
+                                MeterRegistry meterRegistry) {
         this.processedEventRepository = processedEventRepository;
         this.notificationRepository = notificationRepository;
         this.objectMapper = objectMapper;
+        this.dlqMetricCounter = meterRegistry.counter("flashseat.dlq.routed");
     }
 
     @RetryableTopic(
@@ -89,6 +94,7 @@ public class NotificationConsumer {
                           @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
                           @Header(value = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String errorMessage) {
         dlqCounter.incrementAndGet();
+        dlqMetricCounter.increment();
         OrderConfirmedEvent event = objectMapper.readValue(payload, OrderConfirmedEvent.class);
 
         String dltGroup = CONSUMER_GROUP + ".dlt";

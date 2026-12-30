@@ -48,6 +48,12 @@ spring:
 server:
   port: ${SERVER_PORT:8080}
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
 flashseat:
   hold-ttl-seconds: ${SEAT_HOLD_TTL_SECONDS:300}
   hold-sweeper-interval-ms: ${HOLD_SWEEPER_INTERVAL_MS:15000}

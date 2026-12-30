@@ -23,6 +23,8 @@ import com.flashseat.repository.NotificationRepository;
 import com.flashseat.repository.OutboxEventRepository;
 import com.flashseat.repository.SeatRepository;
 import com.flashseat.repository.TicketRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -58,6 +60,9 @@ public class BookingService {
     private final HoldService holdService;
     private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper;
+    private final Counter bookingConfirmedCounter;
+    private final Counter idempotencyReplayCounter;
+    private final Counter bookingConflictCounter;
 
     public BookingService(SeatRepository seatRepository,
                           BookingRepository bookingRepository,
@@ -68,7 +73,8 @@ public class BookingService {
                           MockPaymentService mockPaymentService,
                           HoldService holdService,
                           TransactionTemplate transactionTemplate,
-                          ObjectMapper objectMapper) {
+                          ObjectMapper objectMapper,
+                          MeterRegistry meterRegistry) {
         this.seatRepository = seatRepository;
         this.bookingRepository = bookingRepository;
         this.idempotencyKeyRepository = idempotencyKeyRepository;
@@ -79,6 +85,9 @@ public class BookingService {
         this.holdService = holdService;
         this.transactionTemplate = transactionTemplate;
         this.objectMapper = objectMapper;
+        this.bookingConfirmedCounter = meterRegistry.counter("flashseat.booking.confirmed");
+        this.idempotencyReplayCounter = meterRegistry.counter("flashseat.booking.idempotency.replay");
+        this.bookingConflictCounter = meterRegistry.counter("flashseat.booking.conflict");
     }
 
     public ConfirmResult confirmBooking(String userId,
@@ -185,6 +194,7 @@ public class BookingService {
             }
 
             if (existing.getStatus() == IdempotencyStatus.COMPLETED) {
+                idempotencyReplayCounter.increment();
                 log.info("Idempotency-Key replay hit: key={}", key);
                 return Optional.of(new ConfirmResult(
                         existing.getResponseStatus(),
@@ -275,6 +285,7 @@ public class BookingService {
         idem.complete(201, responseJson);
         idempotencyKeyRepository.save(idem);
 
+        bookingConfirmedCounter.increment();
         log.info("Booking CONFIRMED: booking={} seat={} user={} outboxEvent={}",
                 bookingId, request.seatId(), userId, domainEventId);
 
@@ -282,6 +293,9 @@ public class BookingService {
     }
 
     private ConfirmResult completeWithError(String idempotencyKey, int status, String title, String detail) {
+        if (status == 409) {
+            bookingConflictCounter.increment();
+        }
         String errorJson = toJson(Map.of(
                 "title", title,
                 "status", status,
