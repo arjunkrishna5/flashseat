@@ -10,8 +10,8 @@ const holdOk = new Counter('flashseat_hold_200');
 const holdConflict = new Counter('flashseat_hold_409');
 const unexpected = new Counter('flashseat_unexpected_errors');
 
-// Scenario 3: Sustained realistic flash-sale traffic mix for 20 seconds
-// (~80% browsing live seat map via Redis cache-aside + ~20% hold contention).
+// Scenario 3: Sustained realistic flash-sale traffic mix for 23 seconds
+// (~80% browsing seat map — static layout cached in Redis, live status from PostgreSQL — + ~20% hold contention).
 export const options = {
   scenarios: {
     sustained_mixed: {

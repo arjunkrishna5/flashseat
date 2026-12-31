@@ -9,6 +9,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.annotation.BackOff;
 import org.springframework.kafka.annotation.DltHandler;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -35,15 +36,18 @@ public class NotificationConsumer {
     private final ObjectMapper objectMapper;
     private final AtomicLong dlqCounter = new AtomicLong(0);
     private final Counter dlqMetricCounter;
+    private final boolean testHooksEnabled;
 
     public NotificationConsumer(ProcessedEventRepository processedEventRepository,
                                 NotificationRepository notificationRepository,
                                 ObjectMapper objectMapper,
-                                MeterRegistry meterRegistry) {
+                                MeterRegistry meterRegistry,
+                                @Value("${flashseat.test-hooks.enabled:false}") boolean testHooksEnabled) {
         this.processedEventRepository = processedEventRepository;
         this.notificationRepository = notificationRepository;
         this.objectMapper = objectMapper;
         this.dlqMetricCounter = meterRegistry.counter("flashseat.dlq.routed");
+        this.testHooksEnabled = testHooksEnabled;
     }
 
     @RetryableTopic(
@@ -60,8 +64,8 @@ public class NotificationConsumer {
     public void onOrderConfirmed(String payload) {
         OrderConfirmedEvent event = objectMapper.readValue(payload, OrderConfirmedEvent.class);
 
-        // Deterministic hook to demonstrate Retry Topics -> Dead Letter Queue (DLQ).
-        if (event.userId() != null && event.userId().toLowerCase().startsWith("dlq-test")) {
+        // Deterministic hook (gated by flashseat.test-hooks.enabled) to demonstrate Retry Topics -> DLQ.
+        if (testHooksEnabled && event.userId() != null && event.userId().toLowerCase().startsWith("dlq-test")) {
             throw new IllegalStateException(
                     "Simulated notification gateway outage for user=" + event.userId()
             );

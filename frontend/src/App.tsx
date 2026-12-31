@@ -25,6 +25,7 @@ const DEFAULT_HOLD_TTL_SECONDS = 300;
 interface ActiveHold {
   seatId: string;
   holdToken: string;
+  idempotencyKey: string;
   expiresAtMs: number;
   ttlSeconds: number;
   userId: string;
@@ -180,6 +181,7 @@ export function App() {
       setActiveHold({
         seatId: res.seatId,
         holdToken: res.holdToken,
+        idempotencyKey: createIdempotencyKey(),
         expiresAtMs: new Date(res.expiresAt).getTime(),
         ttlSeconds: res.ttlSeconds || DEFAULT_HOLD_TTL_SECONDS,
         userId: currentUser,
@@ -224,10 +226,10 @@ export function App() {
     setBusyAction('pay');
     setLastDoubleClickNote(null);
     try {
-      const key = createIdempotencyKey();
+      // Reuse the hold's Idempotency-Key across clicks/retries so double-clicks cannot double-charge.
       const res = await confirmBooking(
         currentUser,
-        key,
+        activeHold.idempotencyKey,
         event.id,
         activeHold.seatId,
         activeHold.holdToken,

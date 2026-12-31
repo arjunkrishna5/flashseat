@@ -21,19 +21,22 @@ public class MockPaymentService {
 
     private final long minLatencyMs;
     private final long maxLatencyMs;
+    private final boolean testHooksEnabled;
 
     public MockPaymentService(
             @Value("${flashseat.mock-payment.min-latency-ms:50}") long minLatencyMs,
-            @Value("${flashseat.mock-payment.max-latency-ms:150}") long maxLatencyMs) {
+            @Value("${flashseat.mock-payment.max-latency-ms:150}") long maxLatencyMs,
+            @Value("${flashseat.test-hooks.enabled:false}") boolean testHooksEnabled) {
         this.minLatencyMs = minLatencyMs;
         this.maxLatencyMs = Math.max(minLatencyMs, maxLatencyMs);
+        this.testHooksEnabled = testHooksEnabled;
     }
 
     public String charge(String userId, int amountCents, boolean simulateFailure) {
         simulateGatewayLatency();
 
-        if (simulateFailure || "pay-fail".equalsIgnoreCase(userId)) {
-            log.warn("Mock payment DECLINED for user={} amountCents={}", userId, amountCents);
+        if (testHooksEnabled && (simulateFailure || "pay-fail".equalsIgnoreCase(userId))) {
+            log.warn("Mock payment DECLINED for user={} amountCents={} (test hook enabled)", userId, amountCents);
             throw new PaymentFailedException("Mock payment declined for user: " + userId);
         }
 

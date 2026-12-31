@@ -6,7 +6,10 @@ spring:
 flashseat:
   hold-ttl-seconds: 300
   hold-sweeper-interval-ms: 60000
+  idempotency-cleanup-interval-ms: 60000
   outbox-relay-interval-ms: 200
+  test-hooks:
+    enabled: true
   mock-payment:
     min-latency-ms: 0
     max-latency-ms: 0

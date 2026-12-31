@@ -49,6 +49,7 @@ public class BookingService {
 
     private static final Logger log = LoggerFactory.getLogger(BookingService.class);
     private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
+    private static final Duration STALE_IN_PROGRESS_AFTER = Duration.ofMinutes(2);
 
     private final SeatRepository seatRepository;
     private final BookingRepository bookingRepository;
@@ -101,55 +102,58 @@ public class BookingService {
                 userId + "|" + request.eventId() + "|" + request.seatId() + "|" + request.holdToken()
         );
 
-        // Step 1: Atomically claim Idempotency-Key (or replay/reject if already seen).
+        // Step 1: Atomically claim Idempotency-Key (or replay/reject/reclaim stale IN_PROGRESS).
         Optional<ConfirmResult> existingResult = claimOrResolveIdempotencyKey(idempotencyKey, userId, requestHash);
         if (existingResult.isPresent()) {
             return existingResult.get();
         }
 
-        // Step 2: Pre-check seat hold BEFORE calling payment gateway so expired holds aren't charged.
-        int amountCents;
         try {
-            amountCents = verifyHoldAndGetPrice(request, userId, Instant.now());
-        } catch (ResourceNotFoundException ex) {
-            return completeWithError(idempotencyKey, 404, "Resource Not Found", ex.getMessage());
-        } catch (ConflictException ex) {
-            return completeWithError(idempotencyKey, 409, "Conflict", ex.getMessage());
+            // Step 2: Pre-check seat hold BEFORE calling payment gateway so expired holds aren't charged.
+            int amountCents;
+            try {
+                amountCents = verifyHoldAndGetPrice(request, userId, Instant.now());
+            } catch (ResourceNotFoundException ex) {
+                return completeWithError(idempotencyKey, 404, "Resource Not Found", ex.getMessage());
+            } catch (ConflictException ex) {
+                return completeWithError(idempotencyKey, 409, "Conflict", ex.getMessage());
+            }
+
+            // Step 3: Call external/mock payment OUTSIDE any database transaction or row lock.
+            String paymentRef;
+            try {
+                paymentRef = mockPaymentService.charge(userId, amountCents, simulatePaymentFailure);
+            } catch (PaymentFailedException ex) {
+                return completeWithError(idempotencyKey, 402, "Payment Failed", ex.getMessage());
+            }
+
+            // Step 4: Single ACID transaction:
+            //   seat -> BOOKED (@Version) + booking INSERT (partial unique index)
+            //   + outbox_events INSERT (PENDING) + idempotency_keys -> COMPLETED.
+            ConfirmResult commitResult;
+            try {
+                commitResult = transactionTemplate.execute(status -> commitBookingTransaction(
+                        userId, idempotencyKey, request, paymentRef
+                ));
+            } catch (ObjectOptimisticLockingFailureException | DataIntegrityViolationException ex) {
+                log.warn("Booking commit conflict for seat={} user={}: {}", request.seatId(), userId, ex.getMessage());
+                mockPaymentService.refund(paymentRef, "Seat booking conflict during commit");
+                return completeWithError(idempotencyKey, 409, "Conflict",
+                        "Seat could not be booked due to a concurrent update or duplicate booking");
+            } catch (ConflictException ex) {
+                mockPaymentService.refund(paymentRef, ex.getMessage());
+                return completeWithError(idempotencyKey, 409, "Conflict", ex.getMessage());
+            }
+
+            // Step 5: Keep a BOOKED marker in Redis so sold-out seat requests are blocked at Redis.
+            holdService.markBookedInRedis(request.eventId(), request.seatId());
+
+            return commitResult;
+        } catch (RuntimeException ex) {
+            // Prevent unexpected errors from leaving the idempotency key stuck in IN_PROGRESS.
+            releaseInProgressKeySafely(idempotencyKey);
+            throw ex;
         }
-
-        // Step 3: Call external/mock payment OUTSIDE any database transaction or row lock.
-        String paymentRef;
-        try {
-            paymentRef = mockPaymentService.charge(userId, amountCents, simulatePaymentFailure);
-        } catch (PaymentFailedException ex) {
-            return completeWithError(idempotencyKey, 402, "Payment Failed", ex.getMessage());
-        }
-
-        // Step 4: Single ACID transaction:
-        //   seat -> BOOKED (@Version) + booking INSERT (partial unique index)
-        //   + outbox_events INSERT (PENDING) + idempotency_keys -> COMPLETED.
-        ConfirmResult commitResult;
-        try {
-            commitResult = transactionTemplate.execute(status -> commitBookingTransaction(
-                    userId, idempotencyKey, request, paymentRef
-            ));
-        } catch (ObjectOptimisticLockingFailureException | DataIntegrityViolationException ex) {
-            log.warn("Booking commit conflict for seat={} user={}: {}", request.seatId(), userId, ex.getMessage());
-            mockPaymentService.refund(paymentRef, "Seat booking conflict during commit");
-            return completeWithError(idempotencyKey, 409, "Conflict",
-                    "Seat could not be booked due to a concurrent update or duplicate booking");
-        } catch (ConflictException ex) {
-            mockPaymentService.refund(paymentRef, ex.getMessage());
-            return completeWithError(idempotencyKey, 409, "Conflict", ex.getMessage());
-        }
-
-        // Step 5: Best-effort Lua cleanup of the Redis hold key after DB commit succeeds.
-        holdService.releaseRedisHoldSafely(
-                HoldService.seatHoldKey(request.eventId(), request.seatId()),
-                HoldService.holdValue(userId, request.holdToken())
-        );
-
-        return commitResult;
     }
 
     @Transactional(readOnly = true)
@@ -201,6 +205,19 @@ public class BookingService {
                         existing.getResponseBody(),
                         true
                 ));
+            }
+
+            // Reclaim stale IN_PROGRESS keys orphaned by a crash or restart.
+            int reclaimed = idempotencyKeyRepository.reclaimStale(
+                    key,
+                    requestHash,
+                    now.minus(STALE_IN_PROGRESS_AFTER),
+                    now,
+                    now.plus(IDEMPOTENCY_TTL)
+            );
+            if (reclaimed == 1) {
+                log.warn("Reclaimed stale IN_PROGRESS idempotency key: key={}", key);
+                return Optional.empty();
             }
 
             throw new ConflictException("A booking request with this Idempotency-Key is already in progress");
@@ -290,6 +307,14 @@ public class BookingService {
                 bookingId, request.seatId(), userId, domainEventId);
 
         return new ConfirmResult(201, responseJson, false);
+    }
+
+    private void releaseInProgressKeySafely(String idempotencyKey) {
+        try {
+            transactionTemplate.executeWithoutResult(tx -> idempotencyKeyRepository.releaseInProgress(idempotencyKey));
+        } catch (Exception cleanupEx) {
+            log.warn("Failed to release IN_PROGRESS idempotency key {}: {}", idempotencyKey, cleanupEx.getMessage());
+        }
     }
 
     private ConfirmResult completeWithError(String idempotencyKey, int status, String title, String detail) {

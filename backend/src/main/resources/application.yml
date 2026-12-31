@@ -57,8 +57,11 @@ management:
 flashseat:
   hold-ttl-seconds: ${SEAT_HOLD_TTL_SECONDS:300}
   hold-sweeper-interval-ms: ${HOLD_SWEEPER_INTERVAL_MS:15000}
+  idempotency-cleanup-interval-ms: ${IDEMPOTENCY_CLEANUP_INTERVAL_MS:300000}
   outbox-relay-interval-ms: ${OUTBOX_RELAY_INTERVAL_MS:500}
   outbox-max-retries: ${OUTBOX_MAX_RETRIES:100}
+  test-hooks:
+    enabled: ${TEST_HOOKS_ENABLED:false}
   kafka:
     booking-events-topic: booking.events
     booking-events-dlt-topic: booking.events.dlt

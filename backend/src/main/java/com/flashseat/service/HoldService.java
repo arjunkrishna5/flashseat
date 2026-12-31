@@ -139,6 +139,19 @@ public class HoldService {
         }
     }
 
+    /**
+     * Replaces the temporary hold key with a BOOKED marker so sold-out seat traffic
+     * continues to be rejected at Redis instead of hitting PostgreSQL.
+     */
+    public void markBookedInRedis(UUID eventId, UUID seatId) {
+        String redisKey = seatHoldKey(eventId, seatId);
+        try {
+            redisTemplate.opsForValue().set(redisKey, "BOOKED", Duration.ofHours(1));
+        } catch (Exception ex) {
+            log.warn("Failed to write BOOKED marker in Redis for {}: {}", redisKey, ex.getMessage());
+        }
+    }
+
     public static String seatHoldKey(UUID eventId, UUID seatId) {
         return "seat:" + eventId + ":" + seatId;
     }

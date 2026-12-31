@@ -21,9 +21,9 @@ When you select a seat in FlashSeat, your request goes through a few deliberate 
 
 - **Fast 5-minute seat holds:** Redis handles the first rush of clicks with an atomic claim that expires automatically after 5 minutes. If 500 people click Seat `A1` at once, 1 person wins and the other 499 are turned away instantly with `409 Conflict` before even bothering the database.
 - **Database as the final safety net:** Every hold and confirmed booking is double-checked and saved inside PostgreSQL. Optimistic locking (`@Version`) and a unique rule allowing only one confirmed booking per seat make double-booking physically impossible, even if Redis restarts.
-- **Safe release and cleanup:** A small Redis Lua script checks ownership before deleting a hold, so a delayed cancel request from one user can never erase someone else's newer hold. A background sweeper also clears expired holds inside PostgreSQL every 15 seconds.
+- **Safe release and cleanup:** A small Redis Lua script checks ownership before deleting a hold, so a delayed cancel request from one user can never erase someone else's newer hold. Once a seat is booked, its Redis key switches to a `BOOKED` marker so sold-out traffic continues to be blocked at Redis instead of hitting PostgreSQL. A background sweeper also clears expired holds inside PostgreSQL every 15 seconds.
 - **Fresh seat availability:** Seat layout details (row, number, price) are cached in Redis for speed, while live status (`AVAILABLE`, `HELD`, `BOOKED`) is always read fresh so users never see already-sold seats pretending to be free.
-- **Protection against duplicate payments:** Every checkout sends an `Idempotency-Key` along with a SHA-256 fingerprint of the request. Retrying the same click safely returns the original receipt instead of charging twice, while reusing the same key for a different seat is rejected.
+- **Protection against duplicate payments:** Every hold gets an `Idempotency-Key` reused across checkout clicks and retries, paired with a SHA-256 fingerprint of the request. Retrying the same click returns the original receipt instead of charging twice, while reusing the same key for a different seat is rejected. Stale `IN_PROGRESS` keys orphaned by a crash can be reclaimed after 2 minutes, unexpected errors release the key immediately, and a scheduled job cleans up expired keys.
 - **Reliable background tickets and emails:** Payment simulation runs outside the database transaction so database connections are never stuck waiting on external gateways. Once confirmed, the booking and an outbox event are saved together in one PostgreSQL transaction. A background relay pushes that event to Apache Kafka, where two separate workers generate the QR ticket and log the confirmation email. Duplicate Kafka messages are ignored safely, and repeatedly failing emails retry with backoff before moving to a Dead Letter Queue (DLQ) so nothing disappears silently.
 
 ---
@@ -133,7 +133,7 @@ Once the backend is running, you can browse and test all endpoints interactively
 - `GET /api/v1/bookings/{bookingId}` — Shows the booking receipt, generated QR ticket hash, and email status.
 - `GET /api/v1/admin/status` — Returns live counts for outbox events, tickets, emails, and DLQ failures.
 
-**Test accounts built in:** Pass `dlq-test` as `X-User-Id` to simulate email failure into the DLQ (your QR ticket still generates). Pass `pay-fail` as `X-User-Id` to simulate a declined payment (`402`).
+**Test accounts (gated behind `TEST_HOOKS_ENABLED=true`, `false` by default):** Start the backend with `TEST_HOOKS_ENABLED=true` to use `dlq-test` as `X-User-Id` (simulates email failure into the DLQ while the QR ticket still generates) or `pay-fail` / `X-Simulate-Payment-Failure: true` (simulates a declined payment, `402`).
 
 ---
 
@@ -150,6 +150,7 @@ Run with `./mvnw verify` (or `.\mvnw.cmd verify`). Testcontainers automatically 
 - **`IdempotencyIT`** — 10 parallel checkouts reuse one key: only 1 booking is created; reusing the key for a different seat returns `422`.
 - **`HoldExpiryAndLuaSafetyIT`** — Verifies expired holds clear automatically and an old token cannot delete a new user's hold.
 - **`OutboxAndDlqIT`** — Verifies outbox delivery to Kafka, duplicate messages do not create extra tickets/emails, and `dlq-test` lands in `booking.events.dlt`.
+- **`PaymentFailureAndStaleKeyIT`** — Verifies declined payments (`402`) leave the seat `HELD`, stale `IN_PROGRESS` idempotency keys are reclaimed after 2 minutes, expired keys are cleaned up, and Redis keeps a `BOOKED` marker for sold-out seats.
 
 ### 2. Load and Speed Tests (Grafana k6)
 Measured locally with the entire stack running on one laptop (`50-150ms` simulated payment delay on checkout):
@@ -174,7 +175,7 @@ Measured locally with the entire stack running on one laptop (`50-150ms` simulat
 
 These are intentional simplifications to keep the project focused and easy to run locally:
 
-- **No login/password system:** Users are switched via an `X-User-Id` header or dropdown so the codebase stays focused on booking correctness rather than auth boilerplate.
+- **No login/password or endpoint ownership checks:** Users are switched via an `X-User-Id` header or dropdown so the codebase stays focused on booking correctness rather than auth boilerplate. Because there is no auth layer, `GET /api/v1/bookings/{bookingId}` and `GET /api/v1/admin/status` are intentionally unauthenticated in this demo.
 - **Simulated payments:** `MockPaymentService` mimics network delay and declined cards instead of calling a real gateway like Razorpay or Stripe.
 - **1-second polling instead of WebSockets:** The React seat grid refreshes once every second. It is simple, reliable, and plenty for watching live seat holds and sales happen.
 - **Single-node Kafka and local benchmarks:** The Docker setup runs one broker for local development, and k6 benchmarks ran on a single laptop sharing CPU and RAM with all containers rather than a distributed cloud cluster.
