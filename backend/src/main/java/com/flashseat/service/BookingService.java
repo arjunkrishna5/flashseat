@@ -108,6 +108,9 @@ public class BookingService {
             return existingResult.get();
         }
 
+        String paymentRef = null;
+        boolean refundIssued = false;
+        boolean committed = false;
         try {
             // Step 2: Pre-check seat hold BEFORE calling payment gateway so expired holds aren't charged.
             int amountCents;
@@ -120,7 +123,6 @@ public class BookingService {
             }
 
             // Step 3: Call external/mock payment OUTSIDE any database transaction or row lock.
-            String paymentRef;
             try {
                 paymentRef = mockPaymentService.charge(userId, amountCents, simulatePaymentFailure);
             } catch (PaymentFailedException ex) {
@@ -132,16 +134,20 @@ public class BookingService {
             //   + outbox_events INSERT (PENDING) + idempotency_keys -> COMPLETED.
             ConfirmResult commitResult;
             try {
+                final String chargedRef = paymentRef;
                 commitResult = transactionTemplate.execute(status -> commitBookingTransaction(
-                        userId, idempotencyKey, request, paymentRef
+                        userId, idempotencyKey, request, chargedRef
                 ));
+                committed = true;
             } catch (ObjectOptimisticLockingFailureException | DataIntegrityViolationException ex) {
                 log.warn("Booking commit conflict for seat={} user={}: {}", request.seatId(), userId, ex.getMessage());
                 mockPaymentService.refund(paymentRef, "Seat booking conflict during commit");
+                refundIssued = true;
                 return completeWithError(idempotencyKey, 409, "Conflict",
                         "Seat could not be booked due to a concurrent update or duplicate booking");
             } catch (ConflictException ex) {
                 mockPaymentService.refund(paymentRef, ex.getMessage());
+                refundIssued = true;
                 return completeWithError(idempotencyKey, 409, "Conflict", ex.getMessage());
             }
 
@@ -150,8 +156,13 @@ public class BookingService {
 
             return commitResult;
         } catch (RuntimeException ex) {
-            // Prevent unexpected errors from leaving the idempotency key stuck in IN_PROGRESS.
-            releaseInProgressKeySafely(idempotencyKey);
+            if (paymentRef != null && !committed && !refundIssued) {
+                mockPaymentService.refund(paymentRef, "Unexpected error after charge");
+            }
+            if (!committed) {
+                // Prevent unexpected errors from leaving the idempotency key stuck in IN_PROGRESS.
+                releaseInProgressKeySafely(idempotencyKey);
+            }
             throw ex;
         }
     }

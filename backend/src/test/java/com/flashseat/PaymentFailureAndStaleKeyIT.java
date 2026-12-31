@@ -5,6 +5,8 @@ import com.flashseat.service.HoldService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
+import java.net.URI;
+import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -19,20 +21,41 @@ class PaymentFailureAndStaleKeyIT extends BaseIntegrationTest {
     private IdempotencyCleanupScheduler cleanupScheduler;
 
     @Test
-    void paymentFailureReturns402AndLeavesSeatHeld() throws Exception {
+    void paymentFailureReturns402LeavesSeatHeldAndAllowsRetryWithNewKey() throws Exception {
         UUID seatA1 = seatId(1);
-        HttpResponse<String> hold = holdSeat(CONCERT_EVENT_ID, seatA1, "pay-fail");
+        HttpResponse<String> hold = holdSeat(CONCERT_EVENT_ID, seatA1, "retry-user");
         assertEquals(200, hold.statusCode());
         String token = parseJson(hold.body()).get("holdToken").asString();
 
-        HttpResponse<String> confirm = confirmBooking("pay-fail", "pay-fail-key-1", CONCERT_EVENT_ID, seatA1, token);
-        assertEquals(402, confirm.statusCode());
+        // 1st attempt: simulate declined payment (402)
+        String body = """
+                {"eventId":"%s","seatId":"%s","holdToken":"%s"}
+                """.formatted(CONCERT_EVENT_ID, seatA1, token);
+        HttpRequest declineReq = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl() + "/api/v1/bookings/confirm"))
+                .header("Content-Type", "application/json")
+                .header("X-User-Id", "retry-user")
+                .header("Idempotency-Key", "declined-key-1")
+                .header("X-Simulate-Payment-Failure", "true")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        HttpResponse<String> declined = httpClient.send(declineReq, HttpResponse.BodyHandlers.ofString());
+        assertEquals(402, declined.statusCode());
 
-        Integer bookings = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM bookings", Integer.class);
-        String seatStatus = jdbcTemplate.queryForObject("SELECT status FROM seats WHERE id = ?", String.class, seatA1);
+        Integer bookingsAfterDecline = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM bookings", Integer.class);
+        String seatStatusAfterDecline = jdbcTemplate.queryForObject("SELECT status FROM seats WHERE id = ?", String.class, seatA1);
+        assertEquals(0, bookingsAfterDecline, "Failed payment must not create a booking");
+        assertEquals("HELD", seatStatusAfterDecline, "Failed payment must leave seat HELD so user can retry");
 
-        assertEquals(0, bookings, "Failed payment must not create a booking");
-        assertEquals("HELD", seatStatus, "Failed payment must leave seat HELD so user can retry");
+        // Replaying the SAME declined key must still return the cached 402
+        HttpResponse<String> replayDeclined = confirmBooking("retry-user", "declined-key-1", CONCERT_EVENT_ID, seatA1, token);
+        assertEquals(402, replayDeclined.statusCode());
+
+        // Retrying with a FRESH key succeeds with 201 Created
+        HttpResponse<String> retried = confirmBooking("retry-user", "retry-key-2", CONCERT_EVENT_ID, seatA1, token);
+        assertEquals(201, retried.statusCode(), "Retry with a fresh key after decline must succeed");
+        Integer bookingsAfterRetry = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM bookings", Integer.class);
+        assertEquals(1, bookingsAfterRetry);
     }
 
     @Test

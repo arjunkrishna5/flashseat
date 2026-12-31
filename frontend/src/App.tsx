@@ -240,6 +240,11 @@ export function App() {
         setActiveBooking(details);
         await refreshSeatMap(event.id);
       } else {
+        // Rotate key after an explicit decline (e.g. 402) so the user's retry runs a fresh payment attempt.
+        // Network errors thrown into catch() keep the same key for safe replay.
+        if (res.status === 402) {
+          setActiveHold((h) => (h ? { ...h, idempotencyKey: createIdempotencyKey() } : h));
+        }
         showToast(res.errorMessage ?? 'Payment declined', 'error');
         await refreshSeatMap(event.id);
       }
